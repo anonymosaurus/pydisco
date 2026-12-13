@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pydisco"
+dynamic = ["version"]
+description = "DisCo: Discriminant Analysis of Conditional Dependence, a Gaussian graphical model classifier for detecting distorted survey responses"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [
+    { name = "Anonymized for peer review" },
+]
+keywords = [
+    "gaussian graphical model",
+    "graphical lasso",
+    "discriminant analysis",
+    "classification",
+    "survey",
+    "response distortion",
+    "faking",
+    "careless responding",
+    "psychometrics",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+    "numpy>=1.23",
+    "scipy>=1.9",
+    "joblib>=1.2",
+    "scikit-learn>=1.6",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/anonymosaurus/pydisco"
+Issues = "https://github.com/anonymosaurus/pydisco/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "disco.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "src"]
+addopts = "--doctest-modules --import-mode=importlib"
+filterwarnings = ["ignore::sklearn.exceptions.ConvergenceWarning"]

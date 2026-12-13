@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="DisCo icon"><title>DisCo icon</title>
+<defs>
+  <radialGradient id="sphi" cx="36%" cy="30%" r="75%">
+    <stop offset="0" stop-color="#6D5BD0"/><stop offset=".45" stop-color="#3B2A8C"/>
+    <stop offset="1" stop-color="#140F3A"/></radialGradient>
+  <radialGradient id="glowi" cx="50%" cy="50%" r="50%">
+    <stop offset=".72" stop-color="#C084FC" stop-opacity=".55"/><stop offset="1" stop-color="#C084FC" stop-opacity="0"/></radialGradient>
+  <clipPath id="clipi"><circle cx="122" cy="134" r="108"/></clipPath>
+</defs>
+<circle cx="122" cy="134" r="108" fill="url(#sphi)"/>
+<g clip-path="url(#clipi)" stroke-linecap="round">
+<line x1="45.6" y1="206.6" x2="68.0" y2="223.3" stroke="#E9E4FF" stroke-opacity="0.19" stroke-width="1.06"/>
+<line x1="176.0" y1="223.3" x2="198.4" y2="206.6" stroke="#E9E4FF" stroke-opacity="0.19" stroke-width="1.06"/>
+<line x1="14.0" y1="134.0" x2="45.6" y2="61.4" stroke="#E9E4FF" stroke-opacity="0.25" stroke-width="1.15"/>
+<line x1="176.0" y1="223.3" x2="230.0" y2="134.0" stroke="#E9E4FF" stroke-opacity="0.26" stroke-width="1.17"/>
+<line x1="198.4" y1="157.6" x2="230.0" y2="134.0" stroke="#E9E4FF" stroke-opacity="0.39" stroke-width="1.39"/>
+<line x1="68.0" y1="223.3" x2="122.0" y2="230.2" stroke="#E9E4FF" stroke-opacity="0.40" stroke-width="1.41"/>
+<line x1="122.0" y1="230.2" x2="176.0" y2="223.3" stroke="#E9E4FF" stroke-opacity="0.40" stroke-width="1.41"/>
+<line x1="45.6" y1="157.6" x2="68.0" y2="78.1" stroke="#E9E4FF" stroke-opacity="0.60" stroke-width="1.75"/>
+<line x1="122.0" y1="230.2" x2="122.0" y2="167.4" stroke="#E9E4FF" stroke-opacity="0.62" stroke-width="1.77"/>
+<line x1="68.0" y1="78.1" x2="122.0" y2="85.0" stroke="#E9E4FF" stroke-opacity="0.67" stroke-width="1.86"/>
+<line x1="122.0" y1="85.0" x2="176.0" y2="78.1" stroke="#E9E4FF" stroke-opacity="0.67" stroke-width="1.86"/>
+<line x1="45.6" y1="157.6" x2="122.0" y2="167.4" stroke="#E9E4FF" stroke-opacity="0.68" stroke-width="1.88"/>
+<line x1="122.0" y1="167.4" x2="198.4" y2="157.6" stroke="#E9E4FF" stroke-opacity="0.68" stroke-width="1.88"/>
+<line x1="122.0" y1="167.4" x2="122.0" y2="85.0" stroke="#E9E4FF" stroke-opacity="0.75" stroke-width="1.99"/>
+<circle cx="230.0" cy="134.0" r="3.80" fill="#F5F3FF" fill-opacity="0.55"/>
+<circle cx="45.6" cy="61.4" r="4.93" fill="#F5F3FF" fill-opacity="0.65"/>
+<circle cx="198.4" cy="61.4" r="4.93" fill="#F5F3FF" fill-opacity="0.65"/>
+<circle cx="68.0" cy="223.3" r="5.13" fill="#F5F3FF" fill-opacity="0.67"/>
+<circle cx="176.0" cy="223.3" r="5.13" fill="#F5F3FF" fill-opacity="0.67"/>
+<circle cx="122.0" cy="230.2" r="6.16" fill="#22D3EE" fill-opacity="0.75"/>
+<circle cx="45.6" cy="157.6" r="7.29" fill="#F5F3FF" fill-opacity="0.85"/>
+<circle cx="198.4" cy="157.6" r="7.29" fill="#F5F3FF" fill-opacity="0.85"/>
+<circle cx="68.0" cy="78.1" r="7.40" fill="#A78BFA" fill-opacity="0.86"/>
+<circle cx="176.0" cy="78.1" r="7.40" fill="#22D3EE" fill-opacity="0.86"/>
+<circle cx="122.0" cy="85.0" r="8.42" fill="#F5F3FF" fill-opacity="0.95"/>
+<circle cx="122.0" cy="167.4" r="8.73" fill="#F5F3FF" fill-opacity="0.98"/>
+</g>
+<circle cx="122" cy="134" r="108" fill="none" stroke="#E9D5FF" stroke-opacity=".35" stroke-width="1.30"/>
+<path d="M76.6,63.8 Q80.5,81.5 98.2,85.4 Q80.5,89.3 76.6,107.0 Q72.8,89.3 55.0,85.4 Q72.8,81.5 76.6,63.8Z" fill="#FFFFFF" fill-opacity="0.95"/>
+<path d="M224.6,7.6 Q228.9,27.1 248.4,31.4 Q228.9,35.7 224.6,55.2 Q220.3,35.7 200.8,31.4 Q220.3,27.1 224.6,7.6Z" fill="#FBBF24" fill-opacity="1.0"/>
+</svg>
