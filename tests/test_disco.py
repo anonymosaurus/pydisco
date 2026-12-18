@@ -190,13 +190,17 @@ def test_default_penalty_grid_and_reproducibility():
     a = DisCo(alphas=4, cv=3).fit(X, y)
     b = DisCo(alphas=4, cv=3, n_jobs=2).fit(X, y)
     assert a.alpha_ in a.alphas_
-    # The grid ends at the largest absolute covariance between two standardized
-    # items in any class or in the pooled within-class deviations
+    # The grid ends at the largest sample-size-scaled absolute covariance between
+    # two standardized items in any class or in the pooled within-class deviations
     Z = (X - X.mean(0)) / X.std(0)
     parts = [Z[y == c] for c in (0, 1)]
     parts.append(np.vstack([P - P.mean(0) for P in parts]))
+    n_bar = len(X) / 2
     off = ~np.eye(X.shape[1], dtype=bool)
-    expected = max(np.abs(np.cov(P, rowvar=False, bias=True)[off]).max() for P in parts)
+    expected = max(
+        np.sqrt(len(P) / n_bar) * np.abs(np.cov(P, rowvar=False, bias=True)[off]).max()
+        for P in parts
+    )
     np.testing.assert_allclose(a.alphas_[-1], expected)
     np.testing.assert_allclose(a.alphas_[0], expected * 0.01)
     np.testing.assert_array_equal(a.predict_proba(X), b.predict_proba(X))
@@ -464,10 +468,10 @@ def test_score_fold_fails_fast_on_unworkable_alpha():
     calls = 0
     orig = DisCo._fit_graph
 
-    def counting_fit_graph(self, emp_cov, alpha, _warnings=None):
+    def counting_fit_graph(self, emp_cov, alpha, *, alpha_diag=None, _warnings=None):
         nonlocal calls
         calls += 1
-        return orig(self, emp_cov, alpha, _warnings=_warnings)
+        return orig(self, emp_cov, alpha, alpha_diag=alpha_diag, _warnings=_warnings)
 
     DisCo._fit_graph = counting_fit_graph
     try:
@@ -489,3 +493,41 @@ def test_unscaled_large_variance_retry_step_scales():
     assert not model.used_identity_fallback_
     assert model.alpha_ > 501.0
     assert np.isfinite(model.predict_proba(X)).all()
+
+
+def test_imbalanced_offdiag_penalty_scaling_with_shared_diagonal():
+    """On imbalanced classes, alpha_used (diagonal shift) is shared across all
+    graphs while alpha_offdiag scales as alpha * sqrt(n_bar / n_g)."""
+    from sklearn.covariance import empirical_covariance, graphical_lasso
+
+    X_full, y_full = make_data(n_per_class=200, p=8, mean_shift=0.0, seed=7)
+    X = np.vstack([X_full[y_full == 0][:180], X_full[y_full == 1][:20]])
+    y = np.repeat([0, 1], [180, 20])
+    alpha = 0.1
+    model = DisCo(alpha=alpha).fit(X, y)
+
+    report = model.get_fit_report()
+    assert report[0]["alpha_used"] == alpha
+    assert report[1]["alpha_used"] == alpha
+    assert model.pooled_graph_info_["alpha_used"] == alpha
+    assert np.isclose(report[0]["alpha_offdiag"], alpha * np.sqrt(100 / 180))
+    assert np.isclose(report[1]["alpha_offdiag"], alpha * np.sqrt(100 / 20))
+    assert np.isclose(model.pooled_graph_info_["alpha_offdiag"], alpha * np.sqrt(100 / 200))
+
+    Z = model.global_scaler_.transform(X)
+    for c, n_c in ((0, 180), (1, 20)):
+        S_c = empirical_covariance(Z[y == c])
+        _, P_expected = graphical_lasso(
+            S_c + alpha * np.eye(8), alpha=alpha * np.sqrt(100 / n_c), max_iter=200
+        )
+        P_expected = 0.5 * (P_expected + P_expected.T)
+        np.testing.assert_allclose(model.precisions_[c], P_expected, atol=1e-10)
+
+    # On balanced classes, both classes receive alpha_offdiag == alpha_used
+    X_bal = np.vstack([X_full[y_full == 0][:100], X_full[y_full == 1][:100]])
+    y_bal = np.repeat([0, 1], [100, 100])
+    bal_model = DisCo(alpha=alpha).fit(X_bal, y_bal)
+    bal_report = bal_model.get_fit_report()
+    assert bal_report[0]["alpha_offdiag"] == alpha
+    assert bal_report[1]["alpha_offdiag"] == alpha
+    assert np.isclose(bal_model.pooled_graph_info_["alpha_offdiag"], alpha / np.sqrt(2))

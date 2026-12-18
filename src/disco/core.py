@@ -93,13 +93,16 @@ def _grid(values, name, min_count, make, is_valid, valid_text):
 
 
 def _penalty_range(X, y, n_alphas):
-    """Return the default penalties, log-spaced up to the largest useful one.
+    """Return the default base penalties, log-spaced up to the largest useful one.
 
-    The graphical lasso removes every connection of a graph once the penalty
-    reaches the largest absolute covariance between two items in that graph's
-    data. The range ends at the largest such covariance over the class graphs
-    and the background graph, which is fit to the pooled within-class
-    deviations, and starts at ``_ALPHA_MIN_RATIO`` of it.
+    Each graph uses the shared diagonal shift ``alpha`` and a sample-size-scaled
+    off-diagonal penalty ``alpha * sqrt(n_bar / n_g)``, where ``n_bar`` is the
+    mean class size and ``n_g`` is the graph's sample count. The graphical lasso
+    removes every connection of a graph once its off-diagonal penalty reaches
+    the largest absolute covariance between two items in that graph's data. Each
+    block's maximum off-diagonal covariance is therefore scaled by
+    ``sqrt(n_g / n_bar)`` so that at ``alpha_max`` every graph has no edges.
+    The range runs from ``_ALPHA_MIN_RATIO * alpha_max`` up to ``alpha_max``.
 
     Parameters
     ----------
@@ -114,19 +117,23 @@ def _penalty_range(X, y, n_alphas):
     -------
     alphas : ndarray of shape (n_alphas,)
     """
+    classes = np.unique(y)
+    # Average class size across classes (shared reference scale for off-diagonal scaling)
+    n_bar = X.shape[0] / len(classes)
     # One block of rows per class: X[y == c] keeps the rows whose label is c
-    blocks = [X[y == c] for c in np.unique(y)]
+    blocks = [X[y == c] for c in classes]
     # Overall block: every row minus its own class mean, stacked over classes
     # This is the data of the background graph
     blocks.append(np.vstack([block - block.mean(axis=0) for block in blocks]))
     # True everywhere except on the diagonal to pick out the covariances between
     # different items
     off_diagonal = ~np.eye(X.shape[1], dtype=bool)
-    # The largest absolute between-item covariance over all blocks
+    # The largest scaled absolute between-item covariance over all blocks
     alpha_max = max(
-        # For one block: its covariance matrix, the off-diagonal entries only,
-        # their absolute values, and the maximum (0 if there are none)
-        np.abs(empirical_covariance(block)[off_diagonal]).max(initial=0.0)
+        # Scale by sqrt(n_g / n_bar) so alpha_max zeroes out each graph under
+        # alpha_off = alpha * sqrt(n_bar / n_g)
+        np.sqrt(block.shape[0] / n_bar)
+        * np.abs(empirical_covariance(block)[off_diagonal]).max(initial=0.0)
         # Repeated for every block; max() takes the largest over blocks
         for block in blocks
     )
@@ -502,8 +509,13 @@ class DisCo(_BaseDisCo):
     described by a mean vector and a sparse precision matrix (its "graph"),
     and each observation is assigned to the class whose model best explains
     it. All graphs are estimated at one shared graphical-lasso penalty, so the
-    per-class log-likelihoods are on a comparable scale. The penalty applies to
-    every entry of each precision matrix, including the diagonal. Any number of
+    per-class log-likelihoods are on a comparable scale. Every graph shares the
+    same diagonal shift ``alpha`` (keeping regularized item variances on a
+    common scale), while each graph's off-diagonal ``l1`` penalty scales as
+    ``alpha * sqrt(n_bar / n_g)`` (where ``n_bar`` is the mean class size and
+    ``n_g`` is the graph's sample count) to match the covariance noise rate and
+    prevent spurious edges in smaller classes. On balanced classes, every class
+    graph receives the exact same off-diagonal penalty ``alpha``. Any number of
     classes is supported.
 
     By default the penalty is chosen by cross-validated class-conditional
@@ -897,20 +909,22 @@ class DisCo(_BaseDisCo):
         # if no scaling, return original X.
         return X
 
-    def _fit_graph(self, emp_cov, alpha, _warnings=None):
-        """Fit the graphical lasso once at a fixed penalty.
+    def _fit_graph(self, emp_cov, alpha, *, alpha_diag=None, _warnings=None):
+        """Fit the graphical lasso once at a given off-diagonal and diagonal penalty.
 
-        The penalty applies to every entry of the precision matrix, including
-        the diagonal, as in Friedman, Hastie and Tibshirani (2008). Each
-        estimated variance is then the sample variance plus ``alpha``, so an
-        item with no variance in a class still gets a bounded precision entry.
+        Each estimated variance is the sample variance plus ``alpha_diag``
+        (defaulting to ``alpha``), so items with no variance in a class still
+        get a bounded precision entry while allowing all graphs to share the
+        same diagonal shift. The off-diagonal ``l1`` penalty is ``alpha``.
 
         Parameters
         ----------
         emp_cov : ndarray of shape (n_features, n_features)
             Sample covariance matrix of the standardized data for one graph.
         alpha : float
-            Penalty.
+            Off-diagonal ``l1`` penalty.
+        alpha_diag : float or None, default=None
+            Diagonal shift added to ``emp_cov``. If None, defaults to ``alpha``.
         _warnings : list or None, default=None
             Optional list to collect captured solver warnings instead of
             re-emitting them immediately.
@@ -923,12 +937,12 @@ class DisCo(_BaseDisCo):
         n_iter : int
             Number of solver iterations, or 0 on failure.
         """
-        # scikit-learn's solver leaves the diagonal unpenalized. Adding the
-        # penalty to the diagonal of the covariance gives the same solution as
-        # penalizing the diagonal, because both fix each estimated variance at
-        # the sample variance plus the penalty
-        # emp_cov + alpha * identity adds alpha to each variance
-        penalized_cov = emp_cov + alpha * np.eye(emp_cov.shape[0])
+        # scikit-learn's solver leaves the diagonal unpenalized. Adding
+        # diag_penalty to the diagonal of the covariance keeps each estimated
+        # variance at sample variance + diag_penalty while applying alpha only
+        # to off-diagonal precision entries.
+        diag_penalty = alpha if alpha_diag is None else alpha_diag
+        penalized_cov = emp_cov + diag_penalty * np.eye(emp_cov.shape[0])
         # With one item there is no connection to estimate, and scikit-learn's
         # solver rejects a 1 x 1 matrix. The solution is then exact: the
         # inverse of the penalized variance
@@ -976,22 +990,24 @@ class DisCo(_BaseDisCo):
         return precision, int(n_iter)
 
     def _fit_all_graphs(self, graph_data, alpha, *, retry_on_failure=True):
-        """Fit every graph at one shared penalty.
+        """Fit every graph with a shared diagonal shift and scaled off-diagonal penalty.
 
-        All graphs are fit at ``alpha``. If any graph fails and
-        ``retry_on_failure`` is True, the penalty is raised and every graph is
-        refit at the new value, so all graphs always share one penalty and their
-        log-likelihoods stay on a comparable scale. A larger penalty shrinks the
-        estimates more strongly, which makes the solver more stable. If graphs
-        still fail at the last penalty tried, those graphs are replaced by the
-        identity matrix and the failure is recorded.
+        All graphs receive the same diagonal shift ``alpha`` so regularized
+        item variances stay on a common scale, while each graph's off-diagonal
+        ``l1`` penalty scales as ``alpha * sqrt(n_bar / n_g)`` (where ``n_bar``
+        is the mean class size and ``n_g`` is the graph's sample count). If any
+        graph fails and ``retry_on_failure`` is True, the base penalty ``alpha``
+        is raised and every graph is refit together. A larger penalty shrinks
+        the estimates more strongly, which makes the solver more stable. If
+        graphs still fail at the last penalty tried, those graphs are replaced
+        by the identity matrix and the failure is recorded.
 
         Parameters
         ----------
         graph_data : dict
             Standardized data for each graph, keyed by graph name.
         alpha : float
-            Starting penalty.
+            Starting base/diagonal penalty.
         retry_on_failure : bool, default=True
             Whether to retry at progressively larger penalties when a graph
             fails. Set to False during penalty search, which discards any
@@ -1003,16 +1019,19 @@ class DisCo(_BaseDisCo):
             Precision matrix of each graph, keyed by graph name.
         fit_infos : dict
             Diagnostics of each graph, keyed by graph name: the method used,
-            the penalty used, whether the identity fallback was used, the
-            sample size, the number of features, and the number of solver
-            iterations.
+            the shared base/diagonal penalty used, the scaled off-diagonal
+            penalty used, whether the identity fallback was used, the sample
+            size, the number of features, and the number of solver iterations.
         alpha_used : float
-            The penalty every graph was fit at.
+            The shared base/diagonal penalty every graph was fit at.
         """
         # The covariances do not depend on the penalty, so compute them once
         # rather than on every attempt
         # Sample covariance of each graph's data, keyed by graph name
         covariances = {name: empirical_covariance(X) for name, X in graph_data.items()}
+        n_total = graph_data["pooled_background"].shape[0]
+        n_classes = max(1, len(graph_data) - 1)
+        n_bar = n_total / n_classes
         max_attempts = _MAX_GRAPH_ATTEMPTS if retry_on_failure else 1
         # Index of the last attempt (attempts are numbered from 0)
         last_attempt = max_attempts - 1
@@ -1031,9 +1050,13 @@ class DisCo(_BaseDisCo):
             attempt_warnings = []
             # Each graph in turn
             for name, emp_cov in covariances.items():
+                # Shared diagonal shift alpha_used; off-diagonal l1 penalty scaled
+                # by the sample-size noise factor sqrt(n_bar / n_g)
+                n_g = graph_data[name].shape[0]
+                alpha_off = alpha_used * np.sqrt(n_bar / n_g)
                 # Fit the graph once; precision is None if it failed
                 precision, n_iter = self._fit_graph(
-                    emp_cov, alpha_used, _warnings=attempt_warnings
+                    emp_cov, alpha_off, alpha_diag=alpha_used, _warnings=attempt_warnings
                 )
                 # Store the result under the graph's name
                 fits[name] = (precision, n_iter)
@@ -1102,6 +1125,9 @@ class DisCo(_BaseDisCo):
                 "graph_name": name,
                 "method": "IdentityFallback" if fell_back else "GraphicalLasso",
                 "alpha_used": None if fell_back else alpha_used,
+                "alpha_offdiag": (
+                    None if fell_back else alpha_used * np.sqrt(n_bar / n_samples)
+                ),
                 "identity_fallback_used": fell_back,
                 "n_samples": n_samples,
                 "n_features": n_features,
@@ -1578,12 +1604,11 @@ class DisCoCV(_BaseDisCo):
     Parameters
     ----------
     alphas : int or array-like of shape (n_alphas,), default=10
-        Candidate penalties, each positive. An integer (at least 2) gives
-        that many penalties spaced evenly on a log scale, from 1% of the
-        largest useful penalty up to it. The largest useful penalty is the largest absolute
-        covariance between two items in any class, or in the pooled
-        within-class deviations, after imputation and scaling; at or above it
-        every graph has no connections.
+        Candidate base penalties, each positive. Each graph uses ``alpha`` as
+        a shared diagonal shift and ``alpha * sqrt(n_bar / n_g)`` as its
+        off-diagonal ``l1`` penalty. An integer (at least 2) gives that many
+        penalties spaced evenly on a log scale, from 1% of the largest useful
+        base penalty up to it; at or above it every graph has no connections.
 
     structure_weights : int or array-like of shape (n_weights,), default=30
         Candidate structure weights, each in [0, 1]. An integer gives that
