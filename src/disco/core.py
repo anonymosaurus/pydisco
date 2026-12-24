@@ -7,12 +7,14 @@ which also chooses DisCo's structure weight by cross-validation.
 """
 
 # Standard libraries:
+from itertools import combinations
 import numbers # handles abstract numeric typs
 import warnings # handles warnings
 
 # Scientific computation libraries:
 import numpy as np # numerical operations
 from joblib import Parallel, delayed # parallel processing
+from scipy.linalg import cho_solve
 from scipy.special import logsumexp # log-sum-exp trick for numerical stability
 from scipy.stats import rankdata # ranks of data
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
@@ -39,6 +41,55 @@ _ALPHA_MIN_RATIO = 0.01
 # many fits, so each is cut short. This is a trick to speed up model fitting 
 # similar to sklearn's GraphicalLassoCV. The final fit gets the full max_iter.
 _SEARCH_ITER_SHARE = 0.1
+
+
+def _symmetrize(M):
+    """Return the symmetric part of a square matrix."""
+    return 0.5 * (M + M.T)
+
+
+def _prec_inv_and_logdet(theta):
+    """Return ``(theta^{-1}, log|theta|)`` for a positive-definite precision matrix."""
+    theta_sym = _symmetrize(np.asarray(theta, dtype=float))
+    try:
+        chol = np.linalg.cholesky(theta_sym)
+        eye = np.eye(theta_sym.shape[0], dtype=float)
+        sigma = _symmetrize(cho_solve((chol, True), eye))
+        logdet = 2.0 * float(np.sum(np.log(np.diag(chol))))
+    except np.linalg.LinAlgError:
+        sign, logdet = np.linalg.slogdet(theta_sym)
+        if sign <= 0 or not np.isfinite(logdet):
+            raise np.linalg.LinAlgError("Precision matrix is not positive definite.")
+        sigma = _symmetrize(np.linalg.inv(theta_sym))
+        logdet = float(logdet)
+    return sigma, logdet
+
+
+def _jeffreys_divergence_pair(mu_a, theta_a, sigma_a, logdet_a, mu_b, theta_b, sigma_b, logdet_b):
+    """Return exact symmetric Jeffreys divergence ``(d_level, d_dep)`` in nats.
+
+    Decomposes ``D(a, b) = 0.5 * [D_KL(a || b) + D_KL(b || a)]`` additively into
+    its mean-difference (``D_mu`` / level) and precision-difference (``D_Theta``
+    / dependency) components:
+
+    - ``d_mu(a || b)    = 0.5 * (mu_a - mu_b)^T theta_b (mu_a - mu_b)``
+    - ``d_Theta(a || b) = 0.5 * [tr(theta_b sigma_a) - p - (log|theta_b| - log|theta_a|)]``
+    """
+    p = mu_a.shape[0]
+    diff = mu_a - mu_b
+    d_lvl_ab = 0.5 * float(diff @ theta_b @ diff)
+    d_lvl_ba = 0.5 * float(diff @ theta_a @ diff)
+    d_dep_ab = 0.5 * (float(np.sum(theta_b * sigma_a)) - p - (logdet_b - logdet_a))
+    d_dep_ba = 0.5 * (float(np.sum(theta_a * sigma_b)) - p - (logdet_a - logdet_b))
+    # Clamp tiny floating-point rounding dust below zero
+    d_level = max(0.0, 0.5 * (d_lvl_ab + d_lvl_ba))
+    d_dep = max(0.0, 0.5 * (d_dep_ab + d_dep_ba))
+    return d_level, d_dep
+
+
+def _share(numerator, denominator):
+    """Return ``numerator / denominator`` or ``0.0`` when denominator is non-positive."""
+    return float(numerator / denominator) if denominator > 0.0 else 0.0
 
 
 def _grid(values, name, min_count, make, is_valid, valid_text):
@@ -536,12 +587,13 @@ class DisCo(_BaseDisCo):
         positive number is used as given.
 
     alphas : int or array-like of shape (n_alphas,), default=10
-        Candidate penalties when ``alpha="auto"``, each positive. An integer
-        (at least 2) gives that many penalties spaced evenly on a log scale,
-        from 1% of the largest useful penalty up to it. The largest useful penalty is the
-        largest absolute covariance between two items in any class, or in the
-        pooled within-class deviations, after imputation and scaling; at or
-        above it every graph has no connections.
+        Candidate base penalties when ``alpha="auto"``, each positive. An
+        integer (at least 2) gives that many penalties spaced evenly on a log
+        scale, from 1% of the largest useful base penalty ``alpha_max`` up to
+        it, where ``alpha_max`` is the maximum of
+        ``sqrt(n_g / n_bar) * max_{j != l} |(S_g)_{jl}|`` over all classes and
+        the pooled within-class deviations; at or above it every graph has no
+        connections.
 
     cv : int, cross-validation splitter or iterable, default=5
         Folds for the penalty search when ``alpha="auto"``. An integer gives
@@ -602,10 +654,10 @@ class DisCo(_BaseDisCo):
         within-class deviations.
 
     alpha_ : float
-        Graphical-lasso penalty used for every graph: the chosen penalty when
-        ``alpha="auto"``, otherwise ``alpha``. It is higher if some graph could
-        not be estimated at that value; the penalty is then raised for all
-        graphs together, and a warning is issued.
+        Shared base/diagonal graphical-lasso penalty used for every graph: the
+        chosen penalty when ``alpha="auto"``, otherwise ``alpha``. It is higher
+        if some graph could not be estimated at that value; the penalty is then
+        raised for all graphs together, and a warning is issued.
 
     alphas_ : ndarray of shape (n_alphas,) or None
         Penalties searched, in increasing order. None when ``alpha`` is a
@@ -642,6 +694,25 @@ class DisCo(_BaseDisCo):
 
     n_iter_ : int
         Largest number of graphical-lasso iterations used by any graph.
+
+    d_level_ : float
+        Symmetric Jeffreys divergence (in nats; ``D_mu`` / ``D_level``)
+        attributable to class-mean differences under the fitted blended
+        precision matrices, averaged over all unordered class pairs.
+
+    d_dep_ : float
+        Symmetric Jeffreys divergence (in nats; ``D_Theta`` / ``D_dep``)
+        attributable to differences between the fitted blended precision
+        matrices, averaged over all unordered class pairs. Equals 0 when
+        ``structure_weight == 0``.
+
+    d_total_ : float
+        Total symmetric Jeffreys divergence, ``d_level_ + d_dep_``.
+
+    dep_share_ : float
+        Share of total divergence attributable to the dependency channel
+        (``eta_Theta``), ``d_dep_ / (d_level_ + d_dep_)`` in ``[0, 1]``
+        (0 if ``d_total_ == 0``; percentage ``%_dep = 100 * dep_share_``).
 
     n_features_in_ : int
         Number of features seen during fit.
@@ -792,6 +863,10 @@ class DisCo(_BaseDisCo):
         self.used_identity_fallback_ = False
         self.feature_means_ = None
         self.n_iter_ = None
+        self.d_level_ = None
+        self.d_dep_ = None
+        self.d_total_ = None
+        self.dep_share_ = None
 
     def _impute_missing(self, X):
         """Replace missing values with the training column means.
@@ -1398,7 +1473,13 @@ class DisCo(_BaseDisCo):
             ``structure_weight`` is outside [0, 1], if y has fewer than two
             classes, or if a class has fewer than two samples.
         """
-        return self._fit_impl(X, y, groups=groups, retry_on_failure=True)
+        self._fit_impl(X, y, groups=groups, retry_on_failure=True)
+        div = self.channel_divergence()
+        self.d_level_ = div["d_level"]
+        self.d_dep_ = div["d_dep"]
+        self.d_total_ = div["d_total"]
+        self.dep_share_ = div["dep_share"]
+        return self
 
     def _fit_impl(self, X, y, groups=None, *, retry_on_failure=True):
         """Internal implementation of :meth:`fit`."""
@@ -1585,6 +1666,183 @@ class DisCo(_BaseDisCo):
         # The diagnostics recorded in fit
         return self.graph_fit_info_
 
+    def _blended_precisions(self, w):
+        """Return symmetrized blended precision matrices ``Theta_c(w)``."""
+        if w == 1.0:
+            return {c: _symmetrize(self.precisions_[c]) for c in self.classes_}
+        pool = _symmetrize(self.pooled_precision_)
+        if w == 0.0:
+            return {c: pool for c in self.classes_}
+        return {
+            c: _symmetrize((1.0 - w) * pool + w * self.precisions_[c])
+            for c in self.classes_
+        }
+
+    def _resolve_structure_weight(self, structure_weight):
+        """Validate an optional override structure weight in ``[0, 1]``."""
+        if structure_weight is None:
+            return self._checked_structure_weight()
+        if (
+            isinstance(structure_weight, bool)
+            or not isinstance(structure_weight, numbers.Real)
+            or not np.isfinite(structure_weight)
+            or not 0.0 <= float(structure_weight) <= 1.0
+        ):
+            raise ValueError(
+                f"structure_weight must be a finite number in [0, 1]; got {structure_weight!r}."
+            )
+        return float(structure_weight)
+
+    def channel_divergence(self, structure_weight=None):
+        """Compute exact dual-channel Jeffreys divergence decomposition.
+
+        Decomposes the symmetric Jeffreys divergence between each pair of
+        fitted Gaussian graphical models ``P_c = N(mu_c, Theta_c(w)^{-1})``
+        into non-negative level (``d_level``; ``D_mu``) and dependency
+        (``d_dep``; ``D_Theta``) components measured in nats, along with the
+        dependency share ``dep_share = d_dep / (d_level + d_dep)``
+        (``eta_Theta``) and percentage ``pct_dep = 100 * dep_share`` (``%_dep``).
+
+        Parameters
+        ----------
+        structure_weight : float or None, default=None
+            Optional override in ``[0, 1]``. If None, uses the fitted
+            ``self.structure_weight``.
+
+        Returns
+        -------
+        result : dict
+            Dictionary with keys ``"d_level"``, ``"d_dep"``, ``"d_total"``,
+            ``"dep_share"``, ``"pct_dep"``, ``"structure_weight"``, and
+            ``"pairwise"`` (mapping each unordered class pair ``(c_a, c_b)``
+            to its component dict).
+        """
+        check_is_fitted(self)
+        w = self._resolve_structure_weight(structure_weight)
+        precs = self._blended_precisions(w)
+        cache = {c: _prec_inv_and_logdet(precs[c]) for c in self.classes_}
+
+        pairwise = {}
+        d_levels = []
+        d_deps = []
+        for ca, cb in combinations(self.classes_, 2):
+            sig_a, ld_a = cache[ca]
+            sig_b, ld_b = cache[cb]
+            dl, dd = _jeffreys_divergence_pair(
+                self.means_[ca],
+                precs[ca],
+                sig_a,
+                ld_a,
+                self.means_[cb],
+                precs[cb],
+                sig_b,
+                ld_b,
+            )
+            dt = dl + dd
+            sh = _share(dd, dt)
+            pairwise[(ca, cb)] = {
+                "d_level": dl,
+                "d_dep": dd,
+                "d_total": dt,
+                "dep_share": sh,
+                "pct_dep": 100.0 * sh,
+            }
+            d_levels.append(dl)
+            d_deps.append(dd)
+
+        d_level = float(np.mean(d_levels))
+        d_dep = float(np.mean(d_deps))
+        d_total = d_level + d_dep
+        dep_share = _share(d_dep, d_total)
+        return {
+            "d_level": d_level,
+            "d_dep": d_dep,
+            "d_total": d_total,
+            "dep_share": dep_share,
+            "pct_dep": 100.0 * dep_share,
+            "structure_weight": w,
+            "pairwise": pairwise,
+        }
+
+    def decompose_log_odds(self, X, classes=None, structure_weight=None):
+        """Decompose respondent-level log-odds into level, dependency, and prior terms.
+
+        For a pair of classes ``(c0, c1)``, splits
+        ``log P(c1 | x) - log P(c0 | x)`` identically into:
+
+        - ``level``: linear mean-difference term evaluated under the midpoint
+          precision ``0.5 * (Theta_0(w) + Theta_1(w))``,
+        - ``dep``: quadratic/log-determinant term that vanishes identically
+          whenever ``Theta_0(w) == Theta_1(w)``,
+        - ``prior``: constant log prior ratio ``log(pi_1 / pi_0)``.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Response matrix.
+        classes : tuple of two class labels or None, default=None
+            Pair ``(c0, c1)`` defining the log-odds ``log P(c1|x) - log P(c0|x)``.
+            Required when there are more than two classes; defaults to
+            ``(classes_[0], classes_[1])`` for binary models.
+        structure_weight : float or None, default=None
+            Optional override in ``[0, 1]``. If None, uses
+            ``self.structure_weight``.
+
+        Returns
+        -------
+        result : dict
+            Dictionary with keys ``"level"``, ``"dep"``, ``"prior"``,
+            ``"total"`` (each an ndarray of shape ``(n_samples,)``),
+            ``"classes"`` (``(c0, c1)``), and ``"structure_weight"``.
+        """
+        check_is_fitted(self)
+        X_scaled = self._prepare_new_data(X)
+        if classes is None:
+            if len(self.classes_) != 2:
+                raise ValueError(
+                    "classes=(c0, c1) must be specified when the model has more than two classes."
+                )
+            c0, c1 = self.classes_[0], self.classes_[1]
+        else:
+            if len(classes) != 2:
+                raise ValueError("classes must be a pair (c0, c1) of two distinct class labels.")
+            c0, c1 = classes
+            if c0 == c1:
+                raise ValueError("classes must contain two distinct class labels.")
+            if c0 not in self.means_ or c1 not in self.means_:
+                raise ValueError(
+                    f"classes {classes!r} must both be in fitted classes_ {self.classes_.tolist()}."
+                )
+
+        w = self._resolve_structure_weight(structure_weight)
+        precs = self._blended_precisions(w)
+        th0, th1 = precs[c0], precs[c1]
+        _, ld0 = _prec_inv_and_logdet(th0)
+        _, ld1 = _prec_inv_and_logdet(th1)
+        mu0, mu1 = self.means_[c0], self.means_[c1]
+
+        th_bar = 0.5 * (th0 + th1)
+        mu_bar = 0.5 * (mu0 + mu1)
+        d0 = X_scaled - mu0
+        d1 = X_scaled - mu1
+
+        level = (X_scaled - mu_bar) @ (th_bar @ (mu1 - mu0))
+        dep = 0.5 * (
+            (ld1 - ld0)
+            - np.sum(d1 * (d1 @ (th1 - th_bar)), axis=1)
+            + np.sum(d0 * (d0 @ (th0 - th_bar)), axis=1)
+        )
+        prior_val = float(np.log(self.priors_[c1]) - np.log(self.priors_[c0]))
+        prior = np.full(X_scaled.shape[0], prior_val, dtype=float)
+        return {
+            "level": level,
+            "dep": dep,
+            "prior": prior,
+            "total": level + dep + prior,
+            "classes": (c0, c1),
+            "structure_weight": w,
+        }
+
 
 class DisCoCV(_BaseDisCo):
     """DisCo with the penalty and the structure weight chosen by cross-validation.
@@ -1701,6 +1959,24 @@ class DisCoCV(_BaseDisCo):
     n_iter_ : int
         Largest number of graphical-lasso iterations used by any graph of the
         refit model.
+
+    d_level_ : float
+        Symmetric Jeffreys divergence (in nats; ``D_mu`` / ``D_level``)
+        attributable to class-mean differences in ``best_estimator_``, averaged
+        over unordered class pairs.
+
+    d_dep_ : float
+        Symmetric Jeffreys divergence (in nats; ``D_Theta`` / ``D_dep``)
+        attributable to precision-matrix differences in ``best_estimator_``,
+        averaged over unordered class pairs.
+
+    d_total_ : float
+        Total symmetric Jeffreys divergence, ``d_level_ + d_dep_``.
+
+    dep_share_ : float
+        Share of total divergence attributable to the dependency channel
+        (``eta_Theta``), ``d_dep_ / (d_level_ + d_dep_)`` in ``[0, 1]``
+        (0 if ``d_total_ == 0``; percentage ``%_dep = 100 * dep_share_``).
 
     n_features_in_ : int
         Number of features seen during fit.
@@ -1892,7 +2168,23 @@ class DisCoCV(_BaseDisCo):
         ).fit(X_in, y)
         # Iteration count of the refit model
         self.n_iter_ = self.best_estimator_.n_iter_
+        self.d_level_ = self.best_estimator_.d_level_
+        self.d_dep_ = self.best_estimator_.d_dep_
+        self.d_total_ = self.best_estimator_.d_total_
+        self.dep_share_ = self.best_estimator_.dep_share_
         return self
+
+    def channel_divergence(self, structure_weight=None):
+        """Compute exact dual-channel Jeffreys divergence decomposition on ``best_estimator_``."""
+        check_is_fitted(self)
+        return self.best_estimator_.channel_divergence(structure_weight=structure_weight)
+
+    def decompose_log_odds(self, X, classes=None, structure_weight=None):
+        """Decompose respondent-level log-odds on ``best_estimator_``."""
+        check_is_fitted(self)
+        return self.best_estimator_.decompose_log_odds(
+            X, classes=classes, structure_weight=structure_weight
+        )
 
     def _joint_log_likelihood(self, X):
         """Return the unnormalized class scores of the refit model."""

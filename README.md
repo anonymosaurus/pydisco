@@ -15,7 +15,7 @@
 
 DisCo models each class with a mean vector (the response level) and a sparse precision matrix (the conditional dependencies among items). The precision matrices are estimated with the graphical lasso (Friedman et al., 2008), so the model remains estimable even when the number of items is large relative to the number of respondents.
 
-A single parameter, the structure weight (*w*), determines how much the classification relies on the dependency structure. When *w* = 0, DisCo uses response level only and reduces to a linear classifier; when *w* = 1, it uses each class's own dependency structure. Because the class graphs do not depend on the weight, the weight can be changed on a fitted model without refitting the precision matrix. The graphical-lasso penalty is chosen by cross-validated likelihood, and `DisCoCV` additionally chooses the structure weight by cross-validated AUROC (see [Tuning the penalty and the structure weight](#tuning-the-penalty-and-the-structure-weight)).
+A single parameter, the structure weight (*w*), determines how much the classification relies on the dependency structure. When *w* = 0, all classes share the pooled background dependency structure (reducing to sparse linear discriminant analysis); when *w* = 1, each class uses its own dependency structure alongside its mean profile. Because the class graphs do not depend on the weight, the weight can be changed on a fitted model without refitting the precision matrix. The graphical-lasso penalty is chosen by cross-validated likelihood, and `DisCoCV` additionally chooses the structure weight by cross-validated AUROC (see [Tuning the penalty and the structure weight](#tuning-the-penalty-and-the-structure-weight)).
 
 DisCo handles two or more classes, which can carry any labels (e.g., `"honest"`, `"faking"`, `"careless"`). It passes scikit-learn's estimator checks (`check_estimator`) and can be used with `Pipeline`, `cross_val_score`, `clone`, and the other model-selection tools.
 
@@ -62,7 +62,7 @@ search = DisCoCV().fit(X_train, y_train)    # penalty by 5-fold likelihood, weig
 print(roc_auc_score(y_test, search.predict_proba(X_test)[:, 1]))  # 0.958
 
 model = search.best_estimator_              # DisCo refit at the chosen values
-model.structure_weight = 0.0                # response level only
+model.structure_weight = 0.0                # shared background network (sparse LDA)
 print(roc_auc_score(y_test, model.predict_proba(X_test)[:, 1]))   # 0.476
 ```
 
@@ -96,14 +96,14 @@ Because the class graphs do not depend on the structure weight, the fits from th
 
 When a respondent contributes more than one row (e.g., an honest and a faked response vector), pass the respondent identifiers as `groups` so that all rows of a respondent are kept in the same fold in both searches (e.g., `DisCoCV().fit(X, y, groups=respondent_id)`). An integer `cv` gives stratified folds without shuffling, as in scikit-learn. To shuffle, pass a splitter such as `StratifiedKFold(5, shuffle=True, random_state=0)`.
 
-The results of the penalty search are stored in `alpha_cv_results_`, and the results of the structure-weight search in `cv_results_`, in the format of scikit-learn's `GridSearchCV`. Both can be converted with `pandas.DataFrame`. The chosen weight can also be interpreted substantively: a value close to 0 suggests that the classes differ mainly in response level, whereas a value close to 1 suggests that they differ mainly in dependency structure.
+The results of the penalty search are stored in `alpha_cv_results_`, and the results of the structure-weight search in `cv_results_`, in the format of scikit-learn's `GridSearchCV`. Both can be converted with `pandas.DataFrame`. While the chosen weight *w* acts as a shrinkage parameter tuned for prediction, both `DisCo` and `DisCoCV` also compute an exact post-hoc dual-channel Jeffreys divergence decomposition (in nats; `d_level_`, `d_dep_`, `d_total_`, `dep_share_`, and `channel_divergence()`, plus respondent-level `decompose_log_odds()`) that quantifies the exact share of separating information in each channel without altering predictions.
 
 ## How it works
 
 DisCo is fitted in five steps.
 
 1. All responses are standardized with one scaler fitted to the full training sample, so that all classes are on the same scale.
-2. One penalty $\alpha$ is used for every graph. Unless it is given, it is chosen by cross-validated class-conditional likelihood. The penalty applies to every entry of each precision matrix, including the diagonal. Because all graphs are fitted at the same penalty, they are shrunk to the same degree, and their likelihoods remain comparable.
+2. One base penalty $\alpha$ is selected for every graph (by cross-validated class-conditional likelihood unless given). All graphs share the same diagonal shift $\alpha$ (keeping regularized item variances on a common scale so likelihoods remain comparable), while each graph's off-diagonal $\ell_1$ penalty scales as $\alpha_k = \alpha\sqrt{\bar{n}/n_k}$ (where $\bar{n} = N/K$ is the mean class size and $n_k$ is the graph's sample count, with $k = 0$ denoting the pooled background graph where $n_0 = N$) to match empirical covariance sampling noise and prevent spurious edges in smaller classes. On balanced classes, every class graph receives the exact same off-diagonal penalty $\alpha$.
 3. For each class $k$, DisCo estimates the mean vector $\hat\mu_k$, the prior $\hat\pi_k$ (i.e., the class's share of the training sample), and a sparse precision matrix $\hat\Theta_k$.
 4. A background precision matrix $\hat\Theta_0$ is fitted to the pooled within-class deviations. It represents the dependency structure common to all classes.
 5. For a structure weight $w \in [0, 1]$, each class uses the blended precision matrix
@@ -125,7 +125,7 @@ At `w = 0`, all classes share the background precision matrix, so the decision b
 | Parameter | Default | Description |
 |---|---|---|
 | `alpha` | `"auto"` | Graphical-lasso penalty shared by every graph. `"auto"` chooses it from `alphas` by cross-validated class-conditional log-likelihood; a positive number is used as given. |
-| `alphas` | `10` | Candidate penalties for `alpha="auto"`, or their number (at least 2). An integer spaces them evenly on a log scale from 1% of the largest useful penalty up to that penalty. The largest useful penalty is the largest absolute covariance between two standardized items in any class or in the pooled within-class deviations; at this value, every graph has no connections. |
+| `alphas` | `10` | Candidate base penalties for `alpha="auto"`, or their number (at least 2). An integer spaces them evenly on a log scale from 1% of $\alpha_{\max}$ up to $\alpha_{\max}$, where $\alpha_{\max} = \max_{k \in \{0,\ldots,K\}} \sqrt{n_k/\bar{n}}\,\max_{j \neq l} |(S_k)_{jl}|$ across all classes ($k = 1, \ldots, K$) and the pooled within-class deviations ($k = 0$); at this value, every graph has no connections. |
 | `cv` | `5` | Folds for the penalty search: an integer, a scikit-learn splitter, or an iterable of (train, test) indices. An integer gives stratified folds, which keep each group's rows together when `groups` is passed to `fit`. |
 | `structure_weight` | `1.0` | Weight on each class's own graph relative to the background graph, in `[0, 1]`. It can be changed after fitting; a value outside the range raises an error at `fit` or `predict`. |
 | `max_iter` | `200` | Maximum number of graphical-lasso iterations. |
@@ -153,7 +153,9 @@ At `w = 0`, all classes share the background precision matrix, so the decision b
 | `predict(X)` | Predicted class labels. |
 | `predict_proba(X)` | Class probabilities, one column per class in `classes_`. |
 | `predict_log_proba(X)` | Log of the class probabilities. |
-| `get_fit_report()` | `DisCo` only: diagnostics for each class graph (estimation method, penalty, and whether a fallback was used). |
+| `get_fit_report()` | `DisCo` only: diagnostics for each class graph (estimation method, shared base/diagonal penalty, scaled off-diagonal penalty, and whether a fallback was used). |
+| `channel_divergence(structure_weight=None)` | Exact post-hoc dual-channel Jeffreys divergence decomposition (`d_level`, `d_dep`, `d_total`, `dep_share`, `pct_dep`, `structure_weight`, and `pairwise`). |
+| `decompose_log_odds(X, classes=None, structure_weight=None)` | Respondent-level log-odds decomposition into `level`, `dep`, and `prior` contributions (plus `total`, `classes`, and `structure_weight`). |
 
 ### Fitted attributes of `DisCo`
 
@@ -166,6 +168,7 @@ At `w = 0`, all classes share the background precision matrix, so the decision b
 | `pooled_precision_` | The background precision matrix $\hat\Theta_0$. |
 | `used_identity_fallback_` | `True` if any graph could not be estimated and was replaced by the identity matrix. |
 | `n_iter_` | Largest number of graphical-lasso iterations used by any graph. |
+| `d_level_`, `d_dep_`, `d_total_`, `dep_share_` | Post-hoc symmetric Jeffreys divergence components (in nats) and dependency share `d_dep_ / d_total_` in `[0, 1]`, averaged over unordered class pairs. |
 | `n_features_in_`, `feature_names_in_` | Number and names (for DataFrames) of the columns seen during fitting. New data must match them. |
 
 ### Fitted attributes of `DisCoCV`
@@ -178,7 +181,7 @@ At `w = 0`, all classes share the background precision matrix, so the decision b
 | `cv_results_` | Score of every structure weight in every fold at the chosen penalty, with means, standard deviations, and ranks, in the format of `GridSearchCV`. |
 | `alpha_cv_results_` | Held-out log-likelihood of every penalty in every fold, as for `DisCo`. |
 | `alphas_`, `structure_weights_`, `n_splits_` | The values searched and the number of folds. |
-| `classes_`, `n_iter_`, `n_features_in_`, `feature_names_in_` | As for `DisCo`. |
+| `classes_`, `n_iter_`, `d_level_`, `d_dep_`, `d_total_`, `dep_share_`, `n_features_in_`, `feature_names_in_` | As for `DisCo`. |
 
 ## Practical recommendations
 

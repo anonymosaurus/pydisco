@@ -531,3 +531,102 @@ def test_imbalanced_offdiag_penalty_scaling_with_shared_diagonal():
     assert bal_report[0]["alpha_offdiag"] == alpha
     assert bal_report[1]["alpha_offdiag"] == alpha
     assert np.isclose(bal_model.pooled_graph_info_["alpha_offdiag"], alpha / np.sqrt(2))
+
+
+def test_channel_divergence_defaults_and_identities():
+    """Fitted DisCo and DisCoCV expose d_level_, d_dep_, d_total_, and dep_share_ by default."""
+    X, y = make_data(n_per_class=120, p=8, mean_shift=0.8, seed=11)
+    model = DisCo(alpha=0.1, structure_weight=0.6).fit(X, y)
+
+    assert model.d_level_ >= 0.0
+    assert model.d_dep_ >= 0.0
+    assert np.isclose(model.d_total_, model.d_level_ + model.d_dep_)
+    assert np.isclose(model.dep_share_, model.d_dep_ / model.d_total_)
+    assert 0.0 <= model.dep_share_ <= 1.0
+
+    # At w = 0, precision matrices are identical so d_dep == 0, dep_share == 0, pct_dep == 0
+    d0 = model.channel_divergence(structure_weight=0.0)
+    assert d0["d_dep"] == 0.0
+    assert d0["dep_share"] == 0.0
+    assert d0["pct_dep"] == 0.0
+    assert d0["d_level"] > 0.0
+    assert np.isclose(d0["d_total"], d0["d_level"])
+
+    # Manual symmetric Jeffreys check at w = 1.0
+    d1 = model.channel_divergence(structure_weight=1.0)
+    mu0, mu1 = model.means_[0], model.means_[1]
+    th0, th1 = model.precisions_[0], model.precisions_[1]
+    sig0, sig1 = np.linalg.inv(th0), np.linalg.inv(th1)
+    p = len(mu0)
+    dl_exp = 0.25 * float((mu1 - mu0) @ (th0 + th1) @ (mu1 - mu0))
+    dd_exp = 0.25 * float(np.trace(th0 @ sig1) + np.trace(th1 @ sig0) - 2 * p)
+    sh_exp = dd_exp / (dl_exp + dd_exp)
+    assert np.isclose(d1["d_level"], dl_exp, rtol=1e-10, atol=1e-10)
+    assert np.isclose(d1["d_dep"], dd_exp, rtol=1e-10, atol=1e-10)
+    assert np.isclose(d1["dep_share"], sh_exp, rtol=1e-10, atol=1e-10)
+    assert np.isclose(d1["pct_dep"], 100.0 * sh_exp, rtol=1e-10, atol=1e-10)
+
+    # Identical class means -> d_level == 0, dep_share == 1.0, pct_dep == 100.0
+    rng = np.random.default_rng(42)
+    X0 = rng.normal(size=(100, 6))
+    X1 = rng.normal(size=(100, 6)) @ (np.eye(6) + 0.4 * np.diag(np.ones(5), 1))
+    X0 -= X0.mean(axis=0)
+    X1 -= X1.mean(axis=0)
+    Xm = np.vstack([X0, X1])
+    ym = np.repeat([0, 1], 100)
+    m_dep = DisCo(alpha=0.1, structure_weight=1.0).fit(Xm, ym)
+    assert np.isclose(m_dep.d_level_, 0.0, atol=1e-12)
+    assert m_dep.d_dep_ > 0.0
+    assert np.isclose(m_dep.dep_share_, 1.0, atol=1e-12)
+    assert np.isclose(m_dep.channel_divergence()["pct_dep"], 100.0, atol=1e-10)
+
+    # DisCoCV copies fitted divergence attributes and delegates methods
+    cv_model = DisCoCV(alphas=3, structure_weights=5, cv=2).fit(X, y)
+    assert cv_model.d_level_ == cv_model.best_estimator_.d_level_
+    assert cv_model.d_dep_ == cv_model.best_estimator_.d_dep_
+    assert cv_model.d_total_ == cv_model.best_estimator_.d_total_
+    assert cv_model.dep_share_ == cv_model.best_estimator_.dep_share_
+    assert cv_model.channel_divergence(structure_weight=0.0)["d_dep"] == 0.0
+
+    # Invalid override raises ValueError
+    with pytest.raises(ValueError, match="structure_weight"):
+        model.channel_divergence(structure_weight=1.5)
+    with pytest.raises(ValueError, match="structure_weight"):
+        model.channel_divergence(structure_weight=np.nan)
+
+
+def test_channel_divergence_multiclass_and_log_odds_decomposition():
+    """Multiclass pairwise averaging and exact respondent-level log-odds identity."""
+    rng = np.random.default_rng(123)
+    X = np.vstack([
+        rng.normal(loc=0.0, size=(80, 6)),
+        rng.normal(loc=0.8, size=(80, 6)),
+        rng.normal(loc=-0.5, size=(80, 6)) @ (np.eye(6) + 0.3 * np.diag(np.ones(5), 1)),
+    ])
+    y = np.repeat([0, 1, 2], 80)
+    m3 = DisCo(alpha=0.15, structure_weight=0.7).fit(X, y)
+    div = m3.channel_divergence()
+    assert set(div["pairwise"].keys()) == {(0, 1), (0, 2), (1, 2)}
+    assert np.isclose(div["d_level"], np.mean([v["d_level"] for v in div["pairwise"].values()]))
+    assert np.isclose(div["d_dep"], np.mean([v["d_dep"] for v in div["pairwise"].values()]))
+    assert np.isclose(div["dep_share"], div["d_dep"] / (div["d_level"] + div["d_dep"]))
+    assert np.isclose(div["pct_dep"], 100.0 * div["dep_share"])
+
+    # Must specify classes for K > 2
+    with pytest.raises(ValueError, match="classes="):
+        m3.decompose_log_odds(X[:10])
+
+    dec3 = m3.decompose_log_odds(X[:20], classes=(0, 2))
+    lp3 = m3.predict_log_proba(X[:20])
+    np.testing.assert_allclose(dec3["total"], lp3[:, 2] - lp3[:, 0], atol=1e-10)
+    np.testing.assert_allclose(dec3["level"] + dec3["dep"] + dec3["prior"], dec3["total"], atol=1e-12)
+
+    # Binary DisCoCV decomposition + w = 0 vanishing dependency term
+    Xb, yb = make_data(n_per_class=100, p=8, mean_shift=0.6, seed=9)
+    cv = DisCoCV(alphas=3, structure_weights=[0.0, 0.5, 1.0], cv=2).fit(Xb, yb)
+    dec = cv.decompose_log_odds(Xb[:30])
+    lpb = cv.predict_log_proba(Xb[:30])
+    np.testing.assert_allclose(dec["total"], lpb[:, 1] - lpb[:, 0], atol=1e-10)
+
+    dec0 = cv.decompose_log_odds(Xb[:30], structure_weight=0.0)
+    np.testing.assert_allclose(dec0["dep"], 0.0, atol=1e-12)
