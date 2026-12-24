@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use DisCo in your research, please cite it as below."
 type: software
 title: "DisCo: Discriminant Analysis of Conditional Dependence"
-version: 0.3.0
+version: 0.4.0
 license: MIT
 authors:
   - name: "Anonymized for peer review"

@@ -16,4 +16,4 @@ that penalty, and refits DisCo at the chosen pair.
 from .core import DisCo, DisCoCV
 
 __all__ = ["DisCo", "DisCoCV"]
-__version__ = "0.3.0"
+__version__ = "0.4.0"
